@@ -563,6 +563,8 @@ __global__ void __launch_bounds__(kQBwdThreads)
       sr[i] = __ldg(reinterpret_cast<const uint2 *>(sin + t * kRopeDim + 32 + 4 * m));
     }
   }
+  // In place: each lane's 16-byte store covers values its neighbours loaded above.
+  __syncwarp();
 #pragma unroll
   for (int i = 0; i < NR; ++i) {
     const uint32_t row = row0 + 4 * i;
