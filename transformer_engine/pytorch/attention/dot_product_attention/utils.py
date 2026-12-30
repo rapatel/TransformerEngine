@@ -3587,10 +3587,10 @@ def fused_mla_kv_rope_mxfp8(
 def _check_mla_mxfp8_quantizer(quantizer, name):
     """The given MXFP8 quantizer, or a new E4M3 one, checked for the fused MLA kernels."""
     if quantizer is None:
-        return MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        return MXFP8Quantizer(fp8_dtype=DType.kFloat8E4M3, rowwise=True, columnwise=True)
     if not isinstance(quantizer, MXFP8Quantizer):
         raise TypeError(f"{name} requires MXFP8 quantizers, got {type(quantizer).__name__}.")
-    if quantizer.dtype != tex.DType.kFloat8E4M3:
+    if quantizer.dtype != DType.kFloat8E4M3:
         raise ValueError(f"{name} only produces E4M3 data, got {quantizer.dtype}.")
     if getattr(quantizer, "with_2d_quantization", False):
         raise ValueError(f"{name} does not support 2D MXFP8 quantization.")
@@ -3610,7 +3610,7 @@ def _swizzled_mxfp8_tensor(buffers, shape, dtype, quantizer):
         columnwise_scale_inv=columnwise_scale_inv,
         quantizer=quantizer,
         requires_grad=False,
-        fp8_dtype=tex.DType.kFloat8E4M3,
+        fp8_dtype=DType.kFloat8E4M3,
         with_gemm_swizzled_scales=True,
     )
 
