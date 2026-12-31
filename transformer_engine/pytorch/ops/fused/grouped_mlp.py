@@ -556,6 +556,50 @@ def _use_tmem_post_rht_amax() -> bool:
     return os.environ.get("NVTE_CUTEDSL_FUSED_GROUPED_MLP_FC1_GLU_RHT_AMAX_TMEM", "0") == "1"
 
 
+
+# ---------------------------------------------------------------------------
+# Opt-in launch-config overrides for the cuDNN CuTe DSL grouped GEMMs.
+#   NVTE_CUTEDSL_GROUPED_MLP_CLUSTER[_<KIND>] = "MxN"   e.g. "2x2"  -> cluster_shape_mn
+#   NVTE_CUTEDSL_GROUPED_MLP_MARGIN_<KIND>   = int      -> CUDNNFE_CLUSTER_OVERLAP_MARGIN
+#                                                          for that launch only (clusters)
+# KIND in {GLU, FPROP, DGLU, DGRAD, WGRAD}. Unset -> unchanged behavior.
+# ---------------------------------------------------------------------------
+@functools.lru_cache(maxsize=None)
+def _cutedsl_cluster_override(kind: str) -> Optional[tuple]:
+    value = os.environ.get(f"NVTE_CUTEDSL_GROUPED_MLP_CLUSTER_{kind}")
+    if value is None:
+        value = os.environ.get("NVTE_CUTEDSL_GROUPED_MLP_CLUSTER")
+    if not value:
+        return None
+    m, n = (int(v) for v in value.lower().split("x"))
+    return (m, n)
+
+
+@functools.lru_cache(maxsize=None)
+def _cutedsl_margin_override(kind: str) -> Optional[str]:
+    value = os.environ.get(f"NVTE_CUTEDSL_GROUPED_MLP_MARGIN_{kind}")
+    return None if value in (None, "") else str(int(value))
+
+
+def _launch_cutedsl(kernel_fn, kind: str, kwargs: dict):
+    """Call a cuDNN FE grouped GEMM wrapper with optional cluster/margin overrides."""
+    cluster = _cutedsl_cluster_override(kind)
+    if cluster is not None and "cluster_shape_mn" not in kwargs:
+        kwargs = dict(kwargs, cluster_shape_mn=cluster)
+    margin = _cutedsl_margin_override(kind)
+    if margin is None:
+        return kernel_fn(**kwargs)
+    old = os.environ.get("CUDNNFE_CLUSTER_OVERLAP_MARGIN")
+    os.environ["CUDNNFE_CLUSTER_OVERLAP_MARGIN"] = margin
+    try:
+        return kernel_fn(**kwargs)
+    finally:
+        if old is None:
+            del os.environ["CUDNNFE_CLUSTER_OVERLAP_MARGIN"]
+        else:
+            os.environ["CUDNNFE_CLUSTER_OVERLAP_MARGIN"] = old
+
+
 @functools.lru_cache(maxsize=1)
 def _cudnn_unfused_gemm_disabled() -> bool:
     """Whether the unfused GEMMs run on cuBLAS instead of the cuDNN CuTe DSL kernels.
@@ -833,20 +877,28 @@ def _cudnn_compute_wgrad(
     if single_grouped_weight:
         # Dense mode: single (num_groups, out_features, in_features) tensor
         wgrad_tensor = wgrad_output.rowwise_data.view(offsets.shape[0], out_features, in_features)
-        wgrad_kernel_fn(
-            **common_wgrad_kwargs,
-            output_mode="dense",
-            wgrad_tensor=wgrad_tensor,
-            wgrad_dtype=wgrad_tensor.dtype,
+        _launch_cutedsl(
+            wgrad_kernel_fn,
+            "WGRAD",
+            dict(
+                common_wgrad_kwargs,
+                output_mode="dense",
+                wgrad_tensor=wgrad_tensor,
+                wgrad_dtype=wgrad_tensor.dtype,
+            ),
         )
     else:
         # Discrete mode: per-expert wgrad device pointers
         wgrad_ptrs = tex.copy_data_ptrs_to_device(wgrad_output, wgrad_output[0].device)
-        wgrad_kernel_fn(
-            **common_wgrad_kwargs,
-            output_mode="discrete",
-            wgrad_ptrs=wgrad_ptrs,
-            wgrad_dtype=wgrad_output[0].dtype,
+        _launch_cutedsl(
+            wgrad_kernel_fn,
+            "WGRAD",
+            dict(
+                common_wgrad_kwargs,
+                output_mode="discrete",
+                wgrad_ptrs=wgrad_ptrs,
+                wgrad_dtype=wgrad_output[0].dtype,
+            ),
         )
 
 
@@ -2007,7 +2059,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
 
         # Launch FC1 + act kernel
         # pylint: disable-next=not-callable
-        fc1_kernel_out = fc1_kernel(**fc1_activation_kwargs)
+        fc1_kernel_out = _launch_cutedsl(fc1_kernel, "GLU", fc1_activation_kwargs)
 
         activation_in = fc1_kernel_out["c_tensor"]
         if not use_natural_layouts:
@@ -2345,7 +2397,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                     (fc2_weight_shape[0], 1, in_shape[0] * fc2_weight_shape[0]),
                 )
             )
-            fc2_quant_kernel(**fc2_quant_kwargs)
+            _launch_cutedsl(fc2_quant_kernel, "FPROP", fc2_quant_kwargs)
             fc2_out = fc2_out_buf
 
         # Save state for backward pass
@@ -2872,7 +2924,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_dactivation_kwargs["b_dtype"] = data_dtype
                 fc2_dactivation_kwargs["b_major"] = "k" if use_nvfp4 else "n"
 
-        fc2_dgrad_kernel_out = dactivation_kernel(**fc2_dactivation_kwargs)
+        fc2_dgrad_kernel_out = _launch_cutedsl(dactivation_kernel, "DGLU", fc2_dactivation_kwargs)
         del fc2_dactivation_kwargs, fc2_dy_data, fc2_dy_scales
         clear_tensor_data(activation_in, activation_in._base)
 
@@ -3281,7 +3333,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                         (fc1_weight_shape[1], 1, out_shape[0] * fc1_weight_shape[1]),
                     )
                 )
-                fc1_dgrad_kernel(**fc1_dgrad_kwargs)
+                _launch_cutedsl(fc1_dgrad_kernel, "DGRAD", fc1_dgrad_kwargs)
                 grad_input = grad_input_buffer
 
         # FC1 wgrad GEMM
